@@ -10,7 +10,7 @@ from pathlib import Path
 BASE = "https://api.bitget.com"
 PRODUCT = "USDT-FUTURES"
 STEP = 900000
-TOP_N = 50
+TOP_N = 30
 
 CACHE = Path("ema_cache")
 CACHE.mkdir(exist_ok=True)
