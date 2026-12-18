@@ -15,7 +15,6 @@ PRODUCT = "USDT-FUTURES"
 STEP = 900000
 TOP_N = 30
 RECENT_BARS = 4
-MAX_DISTANCE = 2.0
 WARMUP = 5000
 
 WORKERS = 5
@@ -241,11 +240,9 @@ def get_hour_change(symbol, cutoff):
         if latest - STEP * i not in rows:
             return None
 
-    change = (
+    return (
         rows[latest] / rows[previous] - 1
     ) * 100
-
-    return change
 
 
 def rank_hourly(coins, cutoff):
@@ -451,11 +448,8 @@ def scan(symbol, cutoff):
         and 0 <= bars_since < RECENT_BARS
     )
 
-    matched = (
-        above
-        and recent_cross
-        and 0 < distance <= MAX_DISTANCE
-    )
+    # No EMA distance restriction
+    matched = above and recent_cross
 
     temp = file.with_suffix(".tmp")
 
@@ -484,7 +478,7 @@ def scan(symbol, cutoff):
 
 def main():
     print(
-        "GEON EMA EARLY SURGE V2",
+        "GEON EMA EARLY SURGE V3",
         flush=True
     )
 
@@ -565,24 +559,40 @@ def main():
                 flush=True
             )
 
+    print("Matched:", len(matched), flush=True)
+    print("Ranking errors:", rank_errors, flush=True)
+    print("Ranking skipped:", rank_skipped, flush=True)
+    print("EMA errors:", errors, flush=True)
+    print("EMA skipped:", skipped, flush=True)
+
+    # No matches: do not send Telegram message
+    if not matched:
+        print(
+            "No matching symbols. "
+            "Telegram notification skipped.",
+            flush=True
+        )
+
+        print("Scan complete.", flush=True)
+
+        if errors or rank_errors:
+            raise SystemExit(1)
+
+        return
+
     candle_time = time.strftime(
         "%Y-%m-%d %H:%M",
         time.gmtime(cutoff / 1000 + 32400)
     )
 
     message = (
-        "🚀 GEON 상승 초입 스캐너 V2\n"
+        "🚀 GEON 상승 초입 스캐너 V3\n"
         "━━━━━━━━━━━━━━\n"
         f"🕒 봉 마감: {candle_time} KST\n"
         f"🌐 순위 산출: "
         f"{ranked_count}/{len(coins)}개\n"
         f"🔍 검색 대상: 1H TOP {TOP_N}\n"
-        f"✅ EMA 검사 완료: {checked}개\n"
         f"🟢 조건 충족: {len(matched)}개\n"
-        f"⚠️ 순위 오류: {rank_errors}개\n"
-        f"⚠️ 순위 데이터 부족: {rank_skipped}개\n"
-        f"⚠️ EMA 오류: {errors}개\n"
-        f"⏭ EMA 데이터 부족: {skipped}개\n"
         "━━━━━━━━━━━━━━\n"
     )
 
@@ -591,41 +601,40 @@ def main():
             "⚠️ 일부 종목 제외 순위입니다.\n"
         )
 
-    if matched:
-        for rank, symbol, change1h, change24h, result in matched:
-
-            minutes = result["bars_since"] * 15
-
-            cross_text = (
-                "최신 마감봉"
-                if minutes == 0
-                else f"{minutes}분 전 마감봉"
-            )
-
-            message += (
-                f"\n🪙 {symbol}\n"
-                f"🏆 1시간 상승률 {rank}위\n"
-                f"📈 1H: {change1h:+.2f}%\n"
-                f"📈 24H: {change24h:+.2f}%\n"
-                f"📏 EMA 이격도: "
-                f"{result['distance']:.2f}%\n"
-                f"⏰ 돌파: {cross_text}\n"
-                "━━━━━━━━━━━━━━\n"
-            )
-
-    else:
+    if errors or skipped:
         message += (
-            "\n검사 완료 종목 중 "
-            "조건 충족 종목 없음\n"
+            f"⚠️ EMA 검사 완료: {checked}/{TOP_N}개\n"
+        )
+
+    for rank, symbol, change1h, change24h, result in matched:
+
+        minutes = result["bars_since"] * 15
+
+        cross_text = (
+            "최신 마감봉"
+            if minutes == 0
+            else f"{minutes}분 전 마감봉"
+        )
+
+        message += (
+            f"\n🪙 {symbol}\n"
+            f"🏆 1시간 상승률 {rank}위\n"
+            f"📈 1H: {change1h:+.2f}%\n"
+            f"📈 24H: {change24h:+.2f}%\n"
+            f"💰 마감 종가: {result['close']:.8g}\n"
+            f"📏 EMA 이격도: "
+            f"{result['distance']:.2f}%\n"
+            f"⏰ 돌파: {cross_text}\n"
+            "━━━━━━━━━━━━━━\n"
         )
 
     message += (
         "\n📌 15분봉 EMA448·896\n"
         f"📌 최근 {RECENT_BARS}봉 이내 돌파\n"
-        f"📌 EMA 이격도 {MAX_DISTANCE:g}% 이내"
+        "📌 이격도 제한 없음"
     )
 
-    if len(message) <= 4000:
+    if len(message) <= 3800:
         telegram(message)
 
     else:
@@ -633,7 +642,7 @@ def main():
         part = ""
 
         for line in message.splitlines():
-            if len(part) + len(line) + 1 > 3800:
+            if len(part) + len(line) + 1 > 3500:
                 parts.append(part)
                 part = ""
 
@@ -647,9 +656,6 @@ def main():
                 f"[{i}/{len(parts)}]\n" + part
             )
 
-    print("Matched:", len(matched), flush=True)
-    print("Ranking errors:", rank_errors, flush=True)
-    print("EMA errors:", errors, flush=True)
     print("Scan complete.", flush=True)
 
     if errors or rank_errors:
