@@ -66,8 +66,8 @@ def symbols():
         except (KeyError, ValueError, TypeError):
             continue
 
-    if not ranked:
-        raise RuntimeError("No valid ticker data")
+    if len(ranked) < TOP_N:
+        raise RuntimeError("Insufficient ticker data")
 
     top = sorted(
         ranked.items(),
@@ -107,14 +107,18 @@ def telegram(message):
         "text": message
     }).encode()
 
-    with urllib.request.urlopen(url, body, timeout=20) as r:
-        result = json.load(r)
+    try:
+        with urllib.request.urlopen(url, body, timeout=20) as r:
+            result = json.load(r)
 
         if not result.get("ok"):
             raise RuntimeError("Telegram send failed")
 
+    except Exception:
+        raise RuntimeError("Telegram send failed") from None
 
-def scan(symbol, cutoff, rank, change):
+
+def scan(symbol, cutoff):
     file = CACHE / f"{symbol}.json"
 
     state = (
@@ -122,6 +126,9 @@ def scan(symbol, cutoff, rank, change):
         if file.exists()
         else None
     )
+
+    if state and state["ts"] >= cutoff:
+        state = None
 
     rows = {}
     end = cutoff
@@ -134,9 +141,10 @@ def scan(symbol, cutoff, rank, change):
 
         for row in batch:
             ts = int(row[0])
+            close = float(row[4])
 
-            if ts < cutoff:
-                rows[ts] = float(row[4])
+            if ts < cutoff and close > 0:
+                rows[ts] = close
 
         oldest = min(int(row[0]) for row in batch)
 
@@ -154,97 +162,90 @@ def scan(symbol, cutoff, rank, change):
     if state:
         e448 = state["e448"]
         e896 = state["e896"]
-        prev = state["close"]
+        close = state["close"]
         last = state["ts"]
 
     else:
         if len(rows) < 896:
-            return "SKIP: insufficient candles"
+            return None
 
         last = min(rows)
-        e448 = e896 = prev = rows[last]
+        e448 = e896 = close = rows[last]
 
-    alerts = []
-
-    for ts, close in sorted(rows.items()):
+    for ts, price in sorted(rows.items()):
         if ts <= last:
             continue
 
         if ts - last != STEP:
             raise RuntimeError("Missing candles")
 
-        upper_prev = max(e448, e896)
+        e448 += (price - e448) * 2 / 449
+        e896 += (price - e896) * 2 / 897
 
-        e448 += (close - e448) * 2 / 449
-        e896 += (close - e896) * 2 / 897
-
-        upper = max(e448, e896)
-        lower = min(e448, e896)
-
-        if prev <= upper_prev and close > upper:
-
-            if ts >= cutoff - STEP * 4:
-                order = (
-                    "정배열"
-                    if e448 > e896
-                    else "역배열"
-                )
-
-                signal_time = time.strftime(
-                    "%Y-%m-%d %H:%M",
-                    time.gmtime(
-                        (ts + STEP) / 1000 + 32400
-                    )
-                )
-
-                alerts.append(
-                    f"🚀 GEON EMA TOP 50\n"
-                    f"━━━━━━━━━━━━━━\n"
-                    f"🪙 종목: {symbol}\n"
-                    f"🏆 상승률 순위: {rank}위\n"
-                    f"📈 24시간 상승률: {change * 100:+.2f}%\n"
-                    f"⏰ 봉 마감: {signal_time} KST\n"
-                    f"📊 시간봉: 15분\n"
-                    f"📊 배열: {order}\n"
-                    f"━━━━━━━━━━━━━━\n"
-                    f"💰 돌파 종가: {close:.8g}\n"
-                    f"EMA448: {e448:.8g}\n"
-                    f"EMA896: {e896:.8g}\n"
-                    f"🔵 2차 기준가: {lower:.8g}\n"
-                    f"🔴 손절 기준가: {lower * 0.95:.8g}"
-                )
-
-        prev = close
+        close = price
         last = ts
 
-    for message in alerts:
-        telegram(message)
+    if last != cutoff - STEP:
+        raise RuntimeError("Latest closed candle missing")
 
-    file.write_text(json.dumps({
+    temp = file.with_suffix(".tmp")
+
+    temp.write_text(json.dumps({
         "ts": last,
-        "close": prev,
+        "close": close,
         "e448": e448,
         "e896": e896
     }))
 
-    return f"OK | Alerts: {len(alerts)}"
+    temp.replace(file)
+
+    above = close > max(e448, e896)
+
+    return {
+        "above": above,
+        "close": close,
+        "e448": e448,
+        "e896": e896
+    }
 
 
 def main():
     cutoff = int(time.time() * 1000) // STEP * STEP
 
     coins = symbols()
+
+    matched = []
     errors = 0
+    skipped = 0
+    checked = 0
 
     print("Total symbols:", len(coins), flush=True)
 
     for rank, (symbol, change) in enumerate(coins, 1):
         try:
-            status = scan(symbol, cutoff, rank, change)
+            result = scan(symbol, cutoff)
+
+            if result is None:
+                skipped += 1
+
+                print(
+                    f"[{rank}/50] {symbol} SKIP",
+                    flush=True
+                )
+
+                continue
+
+            checked += 1
+
+            if result["above"]:
+                matched.append((rank, symbol, change))
+                status = "ABOVE EMA"
+
+            else:
+                status = "BELOW EMA"
 
             print(
-                f"[{rank}/{len(coins)}] "
-                f"{symbol} {status}",
+                f"[{rank}/50] {symbol} {status}",
                 flush=True
             )
 
@@ -252,12 +253,54 @@ def main():
             errors += 1
 
             print(
-                f"[{rank}/{len(coins)}] "
-                f"{symbol} ERROR: {type(e).__name__}",
+                f"[{rank}/50] {symbol} "
+                f"ERROR: {type(e).__name__}",
                 flush=True
             )
 
-    print("Scan complete. Errors:", errors, flush=True)
+    candle_time = time.strftime(
+        "%Y-%m-%d %H:%M",
+        time.gmtime(cutoff / 1000 + 32400)
+    )
+
+    message = (
+        "📊 GEON EMA TOP 50 스캔\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🕒 봉 마감: {candle_time} KST\n"
+        f"🔍 대상 종목: {len(coins)}개\n"
+        f"✅ 검사 완료: {checked}개\n"
+        f"🟢 조건 충족: {len(matched)}개\n"
+        f"⚠️ 오류: {errors}개\n"
+        f"⏭ 데이터 부족: {skipped}개\n"
+        "━━━━━━━━━━━━━━\n\n"
+    )
+
+    if matched:
+        for rank, symbol, change in matched:
+            message += (
+                f"{rank}위 | {symbol} | "
+                f"{change * 100:+.2f}%\n"
+            )
+
+    elif errors or skipped:
+        message += "검사 완료 종목 중 조건 충족 없음\n"
+
+    else:
+        message += "조건 충족 종목 없음\n"
+
+    message += (
+        "\n━━━━━━━━━━━━━━\n"
+        "📌 15분봉 EMA448·896 상방 마감\n"
+        "📌 24시간 상승률 TOP 50 기준"
+    )
+
+    telegram(message)
+
+    print("Telegram summary sent", flush=True)
+    print("Matched:", len(matched), flush=True)
+    print("Errors:", errors, flush=True)
+    print("Skipped:", skipped, flush=True)
+    print("Scan complete.", flush=True)
 
     if errors:
         raise SystemExit(1)
