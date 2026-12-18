@@ -1,0 +1,49 @@
+
+name: GEON EMA Scanner
+
+on:
+  schedule:
+    - cron: '2,17,32,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geon-ema-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore EMA cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ema_cache
+          key: ema-${{ github.run_id }}
+          restore-keys: |
+            ema-
+
+      - name: Run scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -u scanner.py
+
+      - name: Save EMA cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ema_cache
+          key: ema-${{ github.run_id }}
