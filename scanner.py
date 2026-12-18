@@ -6,17 +6,48 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
 
 BASE = "https://api.bitget.com"
 PRODUCT = "USDT-FUTURES"
+
 STEP = 900000
 TOP_N = 30
+RECENT_BARS = 4
+MAX_DISTANCE = 2.0
+WARMUP = 5000
+
+WORKERS = 5
+REQUEST_INTERVAL = 0.12
 
 CACHE = Path("ema_cache")
 CACHE.mkdir(exist_ok=True)
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TOKEN = os.environ.get(
+    "TELEGRAM_BOT_TOKEN", ""
+).strip()
+
+CHAT_ID = os.environ.get(
+    "TELEGRAM_CHAT_ID", ""
+).strip()
+
+API_LOCK = Lock()
+NEXT_REQUEST = 0.0
+
+
+def throttle():
+    global NEXT_REQUEST
+
+    with API_LOCK:
+        now = time.monotonic()
+
+        if NEXT_REQUEST > now:
+            time.sleep(NEXT_REQUEST - now)
+
+        NEXT_REQUEST = (
+            time.monotonic() + REQUEST_INTERVAL
+        )
 
 
 def api(path, params):
@@ -24,83 +55,44 @@ def api(path, params):
 
     for i in range(5):
         try:
-            with urllib.request.urlopen(url, timeout=20) as r:
+            throttle()
+
+            with urllib.request.urlopen(
+                url, timeout=20
+            ) as r:
                 result = json.load(r)
 
             if result.get("code") != "00000":
-                raise RuntimeError(result.get("msg"))
+                raise RuntimeError(
+                    result.get("msg", "API error")
+                )
 
-            time.sleep(0.12)
             return result["data"]
+
+        except urllib.error.HTTPError as e:
+            if i == 4:
+                raise
+
+            if e.code == 429:
+                time.sleep(10 * (i + 1))
+            else:
+                time.sleep(2 ** i)
 
         except Exception:
             if i == 4:
                 raise
+
             time.sleep(2 ** i)
 
 
-def symbols():
-    contracts = api("/api/v2/mix/market/contracts", {
-        "productType": PRODUCT
-    })
-
-    active = {
-        x["symbol"] for x in contracts
-        if x.get("symbolStatus") == "normal"
-    }
-
-    tickers = api("/api/v2/mix/market/tickers", {
-        "productType": PRODUCT
-    })
-
-    ranked = {}
-
-    for x in tickers:
-        try:
-            symbol = x["symbol"]
-            change = float(x["change24h"])
-
-            if symbol in active and math.isfinite(change):
-                ranked[symbol] = change
-
-        except (KeyError, ValueError, TypeError):
-            continue
-
-    if len(ranked) < TOP_N:
-        raise RuntimeError("Insufficient ticker data")
-
-    top = sorted(
-        ranked.items(),
-        key=lambda x: x[1],
-        reverse=True
-    )[:TOP_N]
-
-    print(f"=== BITGET TOP {TOP_N} ===", flush=True)
-
-    for rank, (symbol, change) in enumerate(top, 1):
-        print(
-            f"{rank}. {symbol}: {change * 100:+.2f}%",
-            flush=True
-        )
-
-    return top
-
-
-def candles(symbol, end):
-    return api("/api/v2/mix/market/history-candles", {
-        "symbol": symbol,
-        "productType": PRODUCT,
-        "granularity": "15m",
-        "endTime": end,
-        "limit": 200
-    })
-
-
 def telegram_api(method, params=None):
-    if not TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN missing")
+    if not TOKEN or not CHAT_ID:
+        raise RuntimeError("Telegram secrets missing")
 
-    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{TOKEN}/{method}"
+    )
 
     body = urllib.parse.urlencode(
         params or {}
@@ -119,20 +111,7 @@ def telegram_api(method, params=None):
             result = json.load(r)
 
         if not result.get("ok"):
-            reason = str(
-                result.get("description", "Unknown")
-            )
-
-            reason = reason.replace(TOKEN, "[REDACTED]")
-
-            if CHAT_ID:
-                reason = reason.replace(
-                    CHAT_ID, "[CHAT_ID]"
-                )
-
-            raise RuntimeError(
-                f"Telegram API: {reason}"
-            )
+            raise RuntimeError("Telegram API failed")
 
         return result["result"]
 
@@ -144,12 +123,11 @@ def telegram_api(method, params=None):
                 detail.get("description", "Unknown")
             )
 
-            reason = reason.replace(TOKEN, "[REDACTED]")
-
-            if CHAT_ID:
-                reason = reason.replace(
-                    CHAT_ID, "[CHAT_ID]"
-                )
+            reason = reason.replace(
+                TOKEN, "[REDACTED]"
+            ).replace(
+                CHAT_ID, "[CHAT_ID]"
+            )
 
         except Exception:
             reason = "Unknown"
@@ -158,31 +136,20 @@ def telegram_api(method, params=None):
             f"Telegram HTTP {e.code}: {reason}"
         ) from None
 
-    except RuntimeError:
-        raise
-
     except Exception as e:
         raise RuntimeError(
-            f"Telegram connection error: "
-            f"{type(e).__name__}"
+            f"Telegram error: {type(e).__name__}"
         ) from None
 
 
 def check_telegram():
-    if not CHAT_ID:
-        raise RuntimeError("TELEGRAM_CHAT_ID missing")
-
-    print("Checking Telegram bot...", flush=True)
-
     telegram_api("getMe")
-
-    print("Telegram token OK", flush=True)
 
     telegram_api("getChat", {
         "chat_id": CHAT_ID
     })
 
-    print("Telegram chat OK", flush=True)
+    print("Telegram connection OK", flush=True)
 
 
 def telegram(message):
@@ -194,17 +161,194 @@ def telegram(message):
     print("Telegram summary sent", flush=True)
 
 
+def symbols():
+    contracts = api(
+        "/api/v2/mix/market/contracts",
+        {"productType": PRODUCT}
+    )
+
+    active = {
+        x["symbol"] for x in contracts
+        if x.get("symbolStatus") == "normal"
+    }
+
+    tickers = api(
+        "/api/v2/mix/market/tickers",
+        {"productType": PRODUCT}
+    )
+
+    coins = {}
+
+    for x in tickers:
+        try:
+            symbol = x["symbol"]
+            change24 = float(x["change24h"])
+
+            if (
+                symbol in active
+                and math.isfinite(change24)
+            ):
+                coins[symbol] = change24
+
+        except (KeyError, ValueError, TypeError):
+            continue
+
+    return coins
+
+
+def candles(symbol, end, limit=200):
+    return api(
+        "/api/v2/mix/market/history-candles",
+        {
+            "symbol": symbol,
+            "productType": PRODUCT,
+            "granularity": "15m",
+            "endTime": end,
+            "limit": limit
+        }
+    )
+
+
+def parse_candles(batch, cutoff):
+    rows = {}
+
+    for row in batch:
+        ts = int(row[0])
+        close = float(row[4])
+
+        if (
+            ts < cutoff
+            and close > 0
+            and math.isfinite(close)
+        ):
+            rows[ts] = close
+
+    return rows
+
+
+def get_hour_change(symbol, cutoff):
+    batch = candles(symbol, cutoff, limit=10)
+
+    rows = parse_candles(batch, cutoff)
+
+    latest = cutoff - STEP
+    previous = latest - STEP * 4
+
+    if latest not in rows or previous not in rows:
+        return None
+
+    for i in range(5):
+        if latest - STEP * i not in rows:
+            return None
+
+    change = (
+        rows[latest] / rows[previous] - 1
+    ) * 100
+
+    return change
+
+
+def rank_hourly(coins, cutoff):
+    ranked = []
+    errors = 0
+    skipped = 0
+    completed = 0
+
+    print(
+        f"Ranking {len(coins)} symbols "
+        f"by 1H change...",
+        flush=True
+    )
+
+    with ThreadPoolExecutor(
+        max_workers=WORKERS
+    ) as executor:
+
+        futures = {
+            executor.submit(
+                get_hour_change, symbol, cutoff
+            ): symbol
+            for symbol in coins
+        }
+
+        for future in as_completed(futures):
+            symbol = futures[future]
+            completed += 1
+
+            try:
+                change1h = future.result()
+
+                if change1h is None:
+                    skipped += 1
+
+                else:
+                    ranked.append((
+                        symbol,
+                        change1h,
+                        coins[symbol] * 100
+                    ))
+
+            except Exception:
+                errors += 1
+
+            if (
+                completed % 50 == 0
+                or completed == len(coins)
+            ):
+                print(
+                    f"Ranking: {completed}/{len(coins)}"
+                    f" | Errors: {errors}"
+                    f" | Skipped: {skipped}",
+                    flush=True
+                )
+
+    ranked.sort(
+        key=lambda x: x[1],
+        reverse=True
+    )
+
+    if len(ranked) < TOP_N:
+        raise RuntimeError(
+            "Insufficient ranking data"
+        )
+
+    top = ranked[:TOP_N]
+
+    print(
+        f"=== 1H TOP {TOP_N} ===",
+        flush=True
+    )
+
+    for rank, (symbol, change1h, change24h) in enumerate(
+        top, 1
+    ):
+        print(
+            f"{rank}. {symbol}"
+            f" | 1H {change1h:+.2f}%"
+            f" | 24H {change24h:+.2f}%",
+            flush=True
+        )
+
+    return top, errors, skipped, len(ranked)
+
+
 def scan(symbol, cutoff):
     file = CACHE / f"{symbol}.json"
 
-    state = (
-        json.loads(file.read_text())
-        if file.exists()
-        else None
-    )
+    state = None
 
-    if state and state["ts"] >= cutoff:
-        state = None
+    if file.exists():
+        try:
+            state = json.loads(file.read_text())
+        except Exception:
+            state = None
+
+    if state:
+        if (
+            state.get("version") != 2
+            or state.get("ts", cutoff) >= cutoff
+        ):
+            state = None
 
     rows = {}
     end = cutoff
@@ -215,19 +359,21 @@ def scan(symbol, cutoff):
         if not batch:
             break
 
-        for row in batch:
-            ts = int(row[0])
-            close = float(row[4])
+        rows.update(
+            parse_candles(batch, cutoff)
+        )
 
-            if ts < cutoff and close > 0:
-                rows[ts] = close
+        oldest = min(
+            int(row[0]) for row in batch
+        )
 
-        oldest = min(int(row[0]) for row in batch)
-
-        if state and oldest <= state["ts"] + STEP:
+        if (
+            state
+            and oldest <= state["ts"] + STEP
+        ):
             break
 
-        if not state and len(rows) >= 5000:
+        if not state and len(rows) >= WARMUP:
             break
 
         if oldest >= end:
@@ -240,6 +386,8 @@ def scan(symbol, cutoff):
         e896 = state["e896"]
         close = state["close"]
         last = state["ts"]
+        last_cross = state.get("last_cross")
+        count = state.get("count", WARMUP)
 
     else:
         if len(rows) < 896:
@@ -248,6 +396,9 @@ def scan(symbol, cutoff):
         last = min(rows)
         e448 = e896 = close = rows[last]
 
+        last_cross = None
+        count = 1
+
     for ts, price in sorted(rows.items()):
         if ts <= last:
             continue
@@ -255,8 +406,22 @@ def scan(symbol, cutoff):
         if ts - last != STEP:
             raise RuntimeError("Missing candles")
 
+        prev_close = close
+        prev_upper = max(e448, e896)
+
         e448 += (price - e448) * 2 / 449
         e896 += (price - e896) * 2 / 897
+
+        upper = max(e448, e896)
+
+        count += 1
+
+        if (
+            count >= 896
+            and prev_close <= prev_upper
+            and price > upper
+        ):
+            last_cross = ts
 
         close = price
         last = ts
@@ -266,21 +431,51 @@ def scan(symbol, cutoff):
             "Latest closed candle missing"
         )
 
+    upper = max(e448, e896)
+
+    above = close > upper
+
+    distance = (
+        close / upper - 1
+    ) * 100
+
+    bars_since = None
+
+    if last_cross is not None:
+        bars_since = (
+            last - last_cross
+        ) // STEP
+
+    recent_cross = (
+        bars_since is not None
+        and 0 <= bars_since < RECENT_BARS
+    )
+
+    matched = (
+        above
+        and recent_cross
+        and 0 < distance <= MAX_DISTANCE
+    )
+
     temp = file.with_suffix(".tmp")
 
     temp.write_text(json.dumps({
+        "version": 2,
         "ts": last,
         "close": close,
         "e448": e448,
-        "e896": e896
+        "e896": e896,
+        "last_cross": last_cross,
+        "count": count
     }))
 
     temp.replace(file)
 
-    above = close > max(e448, e896)
-
     return {
+        "matched": matched,
         "above": above,
+        "distance": distance,
+        "bars_since": bars_since,
         "close": close,
         "e448": e448,
         "e896": e896
@@ -289,24 +484,37 @@ def scan(symbol, cutoff):
 
 def main():
     print(
-        f"GEON EMA SCANNER TOP {TOP_N}",
+        "GEON EMA EARLY SURGE V2",
         flush=True
     )
 
     check_telegram()
 
-    cutoff = int(time.time() * 1000) // STEP * STEP
+    cutoff = (
+        int(time.time() * 1000)
+        // STEP * STEP
+    )
 
     coins = symbols()
+
+    print(
+        "Total market symbols:",
+        len(coins),
+        flush=True
+    )
+
+    top, rank_errors, rank_skipped, ranked_count = (
+        rank_hourly(coins, cutoff)
+    )
 
     matched = []
     errors = 0
     skipped = 0
     checked = 0
 
-    print("Total symbols:", len(coins), flush=True)
-
-    for rank, (symbol, change) in enumerate(coins, 1):
+    for rank, (symbol, change1h, change24h) in enumerate(
+        top, 1
+    ):
         try:
             result = scan(symbol, cutoff)
 
@@ -314,7 +522,7 @@ def main():
                 skipped += 1
 
                 print(
-                    f"[{rank}/{len(coins)}] "
+                    f"[{rank}/{TOP_N}] "
                     f"{symbol} SKIP",
                     flush=True
                 )
@@ -323,19 +531,27 @@ def main():
 
             checked += 1
 
-            if result["above"]:
-                matched.append(
-                    (rank, symbol, change)
-                )
+            if result["matched"]:
+                matched.append((
+                    rank,
+                    symbol,
+                    change1h,
+                    change24h,
+                    result
+                ))
 
-                status = "ABOVE EMA"
+                status = "MATCH"
 
             else:
-                status = "BELOW EMA"
+                status = "NO MATCH"
 
             print(
-                f"[{rank}/{len(coins)}] "
-                f"{symbol} {status}",
+                f"[{rank}/{TOP_N}] {symbol}"
+                f" | {status}"
+                f" | Distance: "
+                f"{result['distance']:.2f}%"
+                f" | Cross bars: "
+                f"{result['bars_since']}",
                 flush=True
             )
 
@@ -343,7 +559,7 @@ def main():
             errors += 1
 
             print(
-                f"[{rank}/{len(coins)}] "
+                f"[{rank}/{TOP_N}] "
                 f"{symbol} ERROR: "
                 f"{type(e).__name__}",
                 flush=True
@@ -355,46 +571,88 @@ def main():
     )
 
     message = (
-        f"📊 GEON EMA TOP {TOP_N} 스캔\n"
+        "🚀 GEON 상승 초입 스캐너 V2\n"
         "━━━━━━━━━━━━━━\n"
         f"🕒 봉 마감: {candle_time} KST\n"
-        f"🔍 대상 종목: {len(coins)}개\n"
-        f"✅ 검사 완료: {checked}개\n"
+        f"🌐 순위 산출: "
+        f"{ranked_count}/{len(coins)}개\n"
+        f"🔍 검색 대상: 1H TOP {TOP_N}\n"
+        f"✅ EMA 검사 완료: {checked}개\n"
         f"🟢 조건 충족: {len(matched)}개\n"
-        f"⚠️ 오류: {errors}개\n"
-        f"⏭ 데이터 부족: {skipped}개\n"
-        "━━━━━━━━━━━━━━\n\n"
+        f"⚠️ 순위 오류: {rank_errors}개\n"
+        f"⚠️ 순위 데이터 부족: {rank_skipped}개\n"
+        f"⚠️ EMA 오류: {errors}개\n"
+        f"⏭ EMA 데이터 부족: {skipped}개\n"
+        "━━━━━━━━━━━━━━\n"
     )
 
-    if matched:
-        for rank, symbol, change in matched:
-            message += (
-                f"{rank}위 | {symbol} | "
-                f"{change * 100:+.2f}%\n"
-            )
-
-    elif errors or skipped:
+    if rank_errors or rank_skipped:
         message += (
-            "검사 완료 종목 중 조건 충족 없음\n"
+            "⚠️ 일부 종목 제외 순위입니다.\n"
         )
 
+    if matched:
+        for rank, symbol, change1h, change24h, result in matched:
+
+            minutes = result["bars_since"] * 15
+
+            cross_text = (
+                "최신 마감봉"
+                if minutes == 0
+                else f"{minutes}분 전 마감봉"
+            )
+
+            message += (
+                f"\n🪙 {symbol}\n"
+                f"🏆 1시간 상승률 {rank}위\n"
+                f"📈 1H: {change1h:+.2f}%\n"
+                f"📈 24H: {change24h:+.2f}%\n"
+                f"📏 EMA 이격도: "
+                f"{result['distance']:.2f}%\n"
+                f"⏰ 돌파: {cross_text}\n"
+                "━━━━━━━━━━━━━━\n"
+            )
+
     else:
-        message += "조건 충족 종목 없음\n"
+        message += (
+            "\n검사 완료 종목 중 "
+            "조건 충족 종목 없음\n"
+        )
 
     message += (
-        "\n━━━━━━━━━━━━━━\n"
-        "📌 15분봉 EMA448·896 상방 마감\n"
-        f"📌 24시간 상승률 TOP {TOP_N} 기준"
+        "\n📌 15분봉 EMA448·896\n"
+        f"📌 최근 {RECENT_BARS}봉 이내 돌파\n"
+        f"📌 EMA 이격도 {MAX_DISTANCE:g}% 이내"
     )
 
-    telegram(message)
+    if len(message) <= 4000:
+        telegram(message)
+
+    else:
+        parts = []
+        part = ""
+
+        for line in message.splitlines():
+            if len(part) + len(line) + 1 > 3800:
+                parts.append(part)
+                part = ""
+
+            part += line + "\n"
+
+        if part:
+            parts.append(part)
+
+        for i, part in enumerate(parts, 1):
+            telegram(
+                f"[{i}/{len(parts)}]\n" + part
+            )
 
     print("Matched:", len(matched), flush=True)
-    print("Errors:", errors, flush=True)
-    print("Skipped:", skipped, flush=True)
+    print("Ranking errors:", rank_errors, flush=True)
+    print("EMA errors:", errors, flush=True)
     print("Scan complete.", flush=True)
 
-    if errors:
+    if errors or rank_errors:
         raise SystemExit(1)
 
 
