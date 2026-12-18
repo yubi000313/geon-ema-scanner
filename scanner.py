@@ -13,7 +13,7 @@ BASE = "https://api.bitget.com"
 PRODUCT = "USDT-FUTURES"
 
 STEP = 900000
-TOP_N = 30
+TOP_N = 100
 RECENT_BARS = 4
 WARMUP = 5000
 
