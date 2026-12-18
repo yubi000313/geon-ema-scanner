@@ -1,10 +1,10 @@
-
 import os
 import time
 import json
 import math
 import urllib.request
 import urllib.parse
+import urllib.error
 from pathlib import Path
 
 BASE = "https://api.bitget.com"
@@ -15,8 +15,8 @@ TOP_N = 30
 CACHE = Path("ema_cache")
 CACHE.mkdir(exist_ok=True)
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 
 def api(path, params):
@@ -75,7 +75,7 @@ def symbols():
         reverse=True
     )[:TOP_N]
 
-    print("=== BITGET TOP 50 ===", flush=True)
+    print(f"=== BITGET TOP {TOP_N} ===", flush=True)
 
     for rank, (symbol, change) in enumerate(top, 1):
         print(
@@ -96,26 +96,102 @@ def candles(symbol, end):
     })
 
 
-def telegram(message):
-    if not TOKEN or not CHAT_ID:
-        raise RuntimeError("Telegram secrets missing")
+def telegram_api(method, params=None):
+    if not TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN missing")
 
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
 
-    body = urllib.parse.urlencode({
-        "chat_id": CHAT_ID,
-        "text": message
-    }).encode()
+    body = urllib.parse.urlencode(
+        params or {}
+    ).encode()
 
     try:
-        with urllib.request.urlopen(url, body, timeout=20) as r:
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST"
+        )
+
+        with urllib.request.urlopen(
+            request, timeout=25
+        ) as r:
             result = json.load(r)
 
         if not result.get("ok"):
-            raise RuntimeError("Telegram send failed")
+            reason = str(
+                result.get("description", "Unknown")
+            )
 
-    except Exception:
-        raise RuntimeError("Telegram send failed") from None
+            reason = reason.replace(TOKEN, "[REDACTED]")
+
+            if CHAT_ID:
+                reason = reason.replace(
+                    CHAT_ID, "[CHAT_ID]"
+                )
+
+            raise RuntimeError(
+                f"Telegram API: {reason}"
+            )
+
+        return result["result"]
+
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode())
+
+            reason = str(
+                detail.get("description", "Unknown")
+            )
+
+            reason = reason.replace(TOKEN, "[REDACTED]")
+
+            if CHAT_ID:
+                reason = reason.replace(
+                    CHAT_ID, "[CHAT_ID]"
+                )
+
+        except Exception:
+            reason = "Unknown"
+
+        raise RuntimeError(
+            f"Telegram HTTP {e.code}: {reason}"
+        ) from None
+
+    except RuntimeError:
+        raise
+
+    except Exception as e:
+        raise RuntimeError(
+            f"Telegram connection error: "
+            f"{type(e).__name__}"
+        ) from None
+
+
+def check_telegram():
+    if not CHAT_ID:
+        raise RuntimeError("TELEGRAM_CHAT_ID missing")
+
+    print("Checking Telegram bot...", flush=True)
+
+    telegram_api("getMe")
+
+    print("Telegram token OK", flush=True)
+
+    telegram_api("getChat", {
+        "chat_id": CHAT_ID
+    })
+
+    print("Telegram chat OK", flush=True)
+
+
+def telegram(message):
+    telegram_api("sendMessage", {
+        "chat_id": CHAT_ID,
+        "text": message
+    })
+
+    print("Telegram summary sent", flush=True)
 
 
 def scan(symbol, cutoff):
@@ -186,7 +262,9 @@ def scan(symbol, cutoff):
         last = ts
 
     if last != cutoff - STEP:
-        raise RuntimeError("Latest closed candle missing")
+        raise RuntimeError(
+            "Latest closed candle missing"
+        )
 
     temp = file.with_suffix(".tmp")
 
@@ -210,6 +288,13 @@ def scan(symbol, cutoff):
 
 
 def main():
+    print(
+        f"GEON EMA SCANNER TOP {TOP_N}",
+        flush=True
+    )
+
+    check_telegram()
+
     cutoff = int(time.time() * 1000) // STEP * STEP
 
     coins = symbols()
@@ -229,7 +314,8 @@ def main():
                 skipped += 1
 
                 print(
-                    f"[{rank}/50] {symbol} SKIP",
+                    f"[{rank}/{len(coins)}] "
+                    f"{symbol} SKIP",
                     flush=True
                 )
 
@@ -238,14 +324,18 @@ def main():
             checked += 1
 
             if result["above"]:
-                matched.append((rank, symbol, change))
+                matched.append(
+                    (rank, symbol, change)
+                )
+
                 status = "ABOVE EMA"
 
             else:
                 status = "BELOW EMA"
 
             print(
-                f"[{rank}/50] {symbol} {status}",
+                f"[{rank}/{len(coins)}] "
+                f"{symbol} {status}",
                 flush=True
             )
 
@@ -253,8 +343,9 @@ def main():
             errors += 1
 
             print(
-                f"[{rank}/50] {symbol} "
-                f"ERROR: {type(e).__name__}",
+                f"[{rank}/{len(coins)}] "
+                f"{symbol} ERROR: "
+                f"{type(e).__name__}",
                 flush=True
             )
 
@@ -264,7 +355,7 @@ def main():
     )
 
     message = (
-        "📊 GEON EMA TOP 50 스캔\n"
+        f"📊 GEON EMA TOP {TOP_N} 스캔\n"
         "━━━━━━━━━━━━━━\n"
         f"🕒 봉 마감: {candle_time} KST\n"
         f"🔍 대상 종목: {len(coins)}개\n"
@@ -283,7 +374,9 @@ def main():
             )
 
     elif errors or skipped:
-        message += "검사 완료 종목 중 조건 충족 없음\n"
+        message += (
+            "검사 완료 종목 중 조건 충족 없음\n"
+        )
 
     else:
         message += "조건 충족 종목 없음\n"
@@ -291,12 +384,11 @@ def main():
     message += (
         "\n━━━━━━━━━━━━━━\n"
         "📌 15분봉 EMA448·896 상방 마감\n"
-        "📌 24시간 상승률 TOP 50 기준"
+        f"📌 24시간 상승률 TOP {TOP_N} 기준"
     )
 
     telegram(message)
 
-    print("Telegram summary sent", flush=True)
     print("Matched:", len(matched), flush=True)
     print("Errors:", errors, flush=True)
     print("Skipped:", skipped, flush=True)
